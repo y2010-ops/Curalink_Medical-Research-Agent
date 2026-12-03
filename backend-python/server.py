@@ -417,17 +417,37 @@ load_dotenv()
 
 # ── MongoDB setup ──────────────────────────────────────────────────────────
 
+# Plan: MongoDB is optional for the pipeline. If the cluster can't be reached
+# (bad URI, paused or deleted Atlas cluster, DNS failure), get_db() returns None
+# instead of raising, so /chat/stream still answers, just without history.
+# After a failure we wait DB_RETRY_SECONDS before trying again, so a dead
+# cluster doesn't add a DNS lookup and an error log line to every request.
 from pymongo import MongoClient
+from pymongo.errors import PyMongoError
 
 MONGODB_URI = os.getenv("MONGODB_URI", "")
+DB_RETRY_SECONDS = 60
 _db = None
+_db_last_failure = 0.0
 
 
 def get_db():
-    global _db
-    if _db is None and MONGODB_URI:
-        client = MongoClient(MONGODB_URI)
+    global _db, _db_last_failure
+    if _db is not None or not MONGODB_URI:
+        return _db
+    if time.time() - _db_last_failure < DB_RETRY_SECONDS:
+        return None
+    try:
+        client = MongoClient(
+            MONGODB_URI,
+            serverSelectionTimeoutMS=3000,
+            connectTimeoutMS=3000,
+        )
         _db = client.curalink
+    except PyMongoError as e:  # ConfigurationError (DNS/SRV) is a PyMongoError
+        _db_last_failure = time.time()
+        print(f"[DB] MongoDB unavailable, continuing without history: {e}")
+        return None
     return _db
 
 
@@ -770,7 +790,10 @@ async def clear_conversation(session_id: str):
     """Clear conversation history for a session."""
     db = get_db()
     if db is not None:
-        db.conversations.delete_one({"session_id": session_id})
+        try:
+            db.conversations.delete_one({"session_id": session_id})
+        except PyMongoError as e:
+            print(f"[DB] Failed to clear conversation: {e}")
     # Clear relevant cache entries
     keys_to_remove = [k for k in _cache if True]
     for k in keys_to_remove:
